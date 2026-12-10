@@ -1,0 +1,21 @@
+name: pose_transfer
+description: Pose Transfer Visualizer & Reference Video Motion App (16:9)
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  webview_flutter: ^4.9.0
+  webview_flutter_android: ^3.16.7
+  file_picker: ^8.1.2
+  path_provider: ^2.1.4
+  share_plus: ^10.0.2
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/index.html

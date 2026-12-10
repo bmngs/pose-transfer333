@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Pose-transfer (16:9)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #07090d; color: #eef2f7;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    #toolbar {
+      position: fixed; top: 6px; left: 50%; transform: translateX(-50%); z-index: 30;
+      width: min(98vw, 1140px);
+      background: rgba(13, 17, 24, 0.92);
+      border: 1px solid rgba(56, 232, 255, 0.25);
+      border-radius: 8px;
+      padding: 5px 10px;
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 11px;
+    }
+    #toolbar button, #toolbar select, #toolbar label.btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #f1f5f9;
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    #toolbar select option { background: #0f141d; color: #f1f5f9; }
+    #videoFileInput { display: none; }
+    #scrubber { width: 110px; accent-color: #26e6ff; }
+    #timeLabel { font-variant-numeric: tabular-nums; min-width: 82px; color: #94a3b8; }
+    #badge {
+      margin-left: auto;
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: rgba(38, 230, 255, 0.12);
+      border: 1px solid rgba(38, 230, 255, 0.35);
+      color: #67e8f9;
+      font-size: 10px;
+    }
+    #stage {
+      width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+      padding-top: 42px;
+    }
+    #frame16x9 {
+      position: relative;
+      aspect-ratio: 16 / 9;
+      width: min(98vw, calc((100vh - 48px) * 16 / 9));
+      height: auto;
+      max-height: calc(100vh - 48px);
+      background: #0b0e14;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    canvas#vizCanvas { width: 100%; height: 100%; display: block; }
+    #sourceVideo { display: none; }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <label class="btn" for="videoFileInput">Upload Video</label>
+    <input id="videoFileInput" type="file" accept="video/*" />
+    <button id="clearVideoBtn" type="button">Sintetis</button>
+    <button id="playBtn" type="button">Pause</button>
+    <button id="resetBtn" type="button">Reset</button>
+    <input id="scrubber" type="range" min="0" max="10" step="0.02" value="0" />
+    <span id="timeLabel">0.0s / 10.0s</span>
+    <select id="viewMode">
+      <option value="pipeline" selected>Mode 1: 3-Panel Pipeline</option>
+      <option value="wipe">Mode 2: Split-Screen Wipe</option>
+      <option value="retarget">Mode 3: Skeleton &amp; Overlay</option>
+    </select>
+    <select id="actionPreset">
+      <option value="scan_walk" selected>Aksi: Scan + Melangkah</option>
+      <option value="combat_turn">Aksi: Waspada &amp; Menoleh</option>
+    </select>
+    <button id="exportBtn" type="button">Simpan Video</button>
+    <span id="badge">Sintetis • 16:9</span>
+  </div>
+
+  <div id="stage">
+    <div id="frame16x9">
+      <canvas id="vizCanvas" width="1280" height="720"></canvas>
+    </div>
+  </div>
+
+  <video id="sourceVideo" playsinline muted crossorigin="anonymous"></video>
+  <canvas id="procCanvas" width="256" height="144" style="display:none;"></canvas>
+
+  <script>
+    const canvas = document.getElementById('vizCanvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width;
+    const H = canvas.height;
+
+    const procCanvas = document.getElementById('procCanvas');
+    const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+
+    const videoEl = document.getElementById('sourceVideo');
+    const fileInput = document.getElementById('videoFileInput');
+    const clearVideoBtn = document.getElementById('clearVideoBtn');
+    const playBtn = document.getElementById('playBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const exportBtn = document.getElementById('exportBtn');
+    const scrubber = document.getElementById('scrubber');
+    const timeLabel = document.getElementById('timeLabel');
+    const viewMode = document.getElementById('viewMode');
+    const actionPreset = document.getElementById('actionPreset');
+    const badge = document.getElementById('badge');
+
+    let useUploadedVideo = false;
+    let uploadedUrl = null;
+    let duration = 10.0;
+    let simTime = 0;
+    let playing = true;
+    let lastNow = performance.now();
+
+    let trackedPts = null;
+    let prevGray = null;
+    let motionCentroid = { x: 180, y: 210, vx: 0, vy: 0, energy: 0.4 };
+
+    const LIMBS = [
+      [1, 2, '#ff3b30'], [2, 3, '#ff9500'], [3, 4, '#ffcc00'],
+      [1, 5, '#34c759'], [5, 6, '#00c7be'], [6, 7, '#32ade6'],
+      [1, 8, '#ff2d55'], [8, 9, '#af52de'], [9, 10, '#5856d6'],
+      [1, 11, '#007aff'], [11, 12, '#30b0c7'], [12, 13, '#34c759'],
+      [1, 0, '#ff375f'], [0, 14, '#bf5af2'], [0, 15, '#5e5ce6']
+    ];
+
+    function activateVideoBlob(blob, labelName) {
+      if (uploadedUrl) URL.revokeObjectURL(uploadedUrl);
+      uploadedUrl = URL.createObjectURL(blob);
+      useUploadedVideo = true;
+      prevGray = null;
+      trackedPts = null;
+      videoEl.src = uploadedUrl;
+      videoEl.loop = true;
+      videoEl.currentTime = 0;
+      videoEl.play().then(() => {
+        playing = true;
+        playBtn.textContent = 'Pause';
+      }).catch(() => {});
+      badge.textContent = `Video: ${labelName}`;
+    }
+
+    window.loadNativeBase64Video = function(b64, mime, name) {
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      activateVideoBlob(new Blob([arr], { type: mime }), name);
+    };
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      activateVideoBlob(file, file.name);
+    });
+
+    clearVideoBtn.addEventListener('click', () => {
+      useUploadedVideo = false;
+      videoEl.pause();
+      duration = 10.0;
+      scrubber.max = duration.toFixed(2);
+      simTime = 0;
+      playing = true;
+      playBtn.textContent = 'Pause';
+      badge.textContent = 'Sintetis • 16:9';
+    });
+
+    videoEl.addEventListener('loadedmetadata', () => {
+      if (useUploadedVideo && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+        duration = videoEl.duration;
+        scrubber.max = duration.toFixed(2);
+      }
+    });
+
+    playBtn.addEventListener('click', () => {
+      playing = !playing;
+      playBtn.textContent = playing ? 'Pause' : 'Play';
+      lastNow = performance.now();
+      if (useUploadedVideo) {
+        if (playing) videoEl.play().catch(() => {});
+        else videoEl.pause();
+      }
+    });
+
+    resetBtn.addEventListener('click', () => {
+      simTime = 0;
+      if (useUploadedVideo) videoEl.currentTime = 0;
+    });
+
+    scrubber.addEventListener('input', (e) => {
+      const val = parseFloat(e.target.value);
+      playing = false;
+      playBtn.textContent = 'Play';
+      simTime = val;
+      if (useUploadedVideo) {
+        videoEl.pause();
+        videoEl.currentTime = val;
+      }
+    });
+
+    let isRecording = false;
+    window.triggerNativeExport = function() {
+      if (isRecording || typeof canvas.captureStream !== 'function') return;
+      isRecording = true;
+      exportBtn.textContent = 'Merekam 6s...';
+      badge.textContent = 'Merekam 16:9...';
+
+      const stream = canvas.captureStream(24);
+      const mime = MediaRecorder.isTypeSupported('video/mp4')
+        ? 'video/mp4'
+        : 'video/webm';
+      const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+      const chunks = [];
+      const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 5000000 });
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      rec.onstop = () => {
+        isRecording = false;
+        exportBtn.textContent = 'Simpan Video';
+        badge.textContent = 'Selesai Export 16:9';
+        const blob = new Blob(chunks, { type: mime });
+        const filename = `pose_transfer_16x9.${ext}`;
+
+        if (window.FlutterExporter && typeof window.FlutterExporter.postMessage === 'function') {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const dataUrl = reader.result || '';
+            const b64 = dataUrl.split(',')[1] || '';
+            window.FlutterExporter.postMessage(JSON.stringify({ base64: b64, filename }));
+          };
+          reader.readAsDataURL(blob);
+        } else {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          a.click();
+        }
+      };
+
+      rec.start(250);
+      setTimeout(() => {
+        if (rec.state === 'recording') rec.stop();
+      }, 6000);
+    };
+
+    exportBtn.addEventListener('click', () => window.triggerNativeExport());
+
+    function analyzeUploadedVideoFrame() {
+      if (videoEl.readyState < 2) return;
+      const pw = procCanvas.width;
+      const ph = procCanvas.height;
+      procCtx.drawImage(videoEl, 0, 0, pw, ph);
+      const frame = procCtx.getImageData(0, 0, pw, ph).data;
+
+      const gray = new Float32Array(pw * ph);
+      let sumX = 0, sumY = 0, count = 0, diffSum = 0;
+
+      for (let i = 0, p = 0; i < frame.length; i += 4, p++) {
+        const g = 0.299 * frame[i] + 0.587 * frame[i + 1] + 0.114 * frame[i + 2];
+        gray[p] = g;
+        if (prevGray) {
+          const d = Math.abs(g - prevGray[p]);
+          diffSum += d;
+          if (d > 18) {
+            sumX += p % pw;
+            sumY += Math.floor(p / pw);
+            count++;
+          }
+        }
+      }
+      prevGray = gray;
+
+      const normEnergy = Math.min(1.5, diffSum / (pw * ph * 14));
+      let cxNorm = 0.5, cyNorm = 0.52;
+      if (count > 20) {
+        cxNorm = Math.max(0.22, Math.min(0.78, (sumX / count) / pw));
+        cyNorm = Math.max(0.28, Math.min(0.72, (sumY / count) / ph));
+      }
+
+      const targetX = 50 + cxNorm * 260;
+      const targetY = 175 + (cyNorm - 0.3) * 160;
+      const vx = (targetX - motionCentroid.x) * 0.25;
+      const vy = (targetY - motionCentroid.y) * 0.25;
+
+      motionCentroid = {
+        x: motionCentroid.x + vx,
+        y: motionCentroid.y + vy,
+        vx, vy,
+        energy: motionCentroid.energy * 0.75 + normEnergy * 0.25
+      };
+
+      const t = videoEl.currentTime || 0;
+      const sway = Math.sin(t * 4.2 + motionCentroid.energy * 3.0) * (0.18 + motionCentroid.energy * 0.35);
+      const lean = Math.max(-0.25, Math.min(0.25, motionCentroid.vx * 0.06));
+      const lift = Math.sin(t * 3.5) * (8 + motionCentroid.energy * 14);
+
+      const hipX = motionCentroid.x;
+      const hipY = Math.max(210, Math.min(325, motionCentroid.y + 45));
+      const neckX = hipX + Math.sin(lean) * 82;
+      const neckY = hipY - Math.cos(lean) * 82;
+      const noseX = neckX + Math.sin(lean * 1.3) * 26;
+      const noseY = neckY - Math.cos(lean * 1.3) * 26;
+
+      const rShX = neckX - 24, rShY = neckY + 4;
+      const rElX = rShX - 20 + Math.sin(sway - 0.4) * 26;
+      const rElY = rShY + 28 + Math.cos(sway - 0.4) * 22;
+      const rWrX = rElX - 16 + Math.sin(sway - 0.9) * 26;
+      const rWrY = rElY + 18 + Math.cos(sway - 0.9) * 20 - lift * 0.4;
+
+      const lShX = neckX + 24, lShY = neckY + 4;
+      const lElX = lShX + 20 - Math.sin(sway) * 26;
+      const lElY = lShY + 28 + Math.cos(sway) * 22;
+      const lWrX = lElX + 16 - Math.sin(sway + 0.5) * 26;
+      const lWrY = lElY + 22 + Math.cos(sway + 0.5) * 20;
+
+      const stride = Math.sin(t * 4.5 + motionCentroid.energy * 2.0) * (0.25 + motionCentroid.energy * 0.35);
+      const rHpX = hipX - 13, rHpY = hipY;
+      const rKnX = rHpX + Math.sin(stride) * 54;
+      const rKnY = rHpY + Math.cos(stride) * 54;
+      const rAnX = rKnX + Math.sin(stride * 0.7) * 52;
+      const rAnY = rKnY + Math.cos(stride * 0.7) * 52;
+
+      const lHpX = hipX + 13, lHpY = hipY;
+      const lKnX = lHpX - Math.sin(stride) * 54;
+      const lKnY = lHpY + Math.cos(stride) * 54;
+      const lAnX = lKnX - Math.sin(stride * 0.7) * 52;
+      const lAnY = lKnY + Math.cos(stride * 0.7) * 52;
+
+      trackedPts = [
+        [noseX, noseY], [neckX, neckY],
+        [rShX, rShY], [rElX, rElY], [rWrX, rWrY],
+        [lShX, lShY], [lElX, lElY], [lWrX, lWrY],
+        [rHpX, rHpY], [rKnX, rKnY], [rAnX, rAnY],
+        [lHpX, lHpY], [lKnX, lKnY], [lAnX, lAnY],
+        [noseX - 6, noseY - 4], [noseX + 6, noseY - 4]
+      ];
+    }
+
+    function computeSyntheticSkeleton(t, preset, character) {
+      const isRaka = character === 'raka';
+      const scaleH = isRaka ? 1.05 : 0.94;
+      const shoulderW = isRaka ? 34 : 26;
+      const hipW = isRaka ? 22 : 20;
+      const upperArm = isRaka ? 46 : 41;
+      const foreArm = isRaka ? 42 : 38;
+      const thigh = isRaka ? 58 : 52;
+      const shin = isRaka ? 56 : 50;
+
+      let hipX = isRaka ? 235 : 120;
+      let hipY = 290;
+      let torsoLean = 0;
+      let headTilt = 0;
+      let rShoulderAng = 0.25, rElbowAng = 0.2;
+      let lShoulderAng = -0.25, lElbowAng = -0.2;
+      let rHipAng = 0.08, rKneeAng = 0.05;
+      let lHipAng = -0.08, lKneeAng = 0.05;
+
+      if (preset === 'scan_walk') {
+        if (isRaka) {
+          hipX = 235 + Math.sin(t * 1.2) * 4;
+          hipY = 285 + Math.sin(t * 2.4) * 2;
+          torsoLean = -0.06 + Math.sin(t * 1.4) * 0.02;
+          headTilt = -0.14 + Math.sin(t * 1.8) * 0.06;
+          rShoulderAng = -0.75 + Math.sin(t * 2.2) * 0.06;
+          rElbowAng = -1.25 + Math.cos(t * 2.8) * 0.08;
+          lShoulderAng = 0.22 + Math.sin(t * 1.5) * 0.04;
+          lElbowAng = 0.28;
+          rHipAng = 0.14; rKneeAng = 0.08;
+          lHipAng = -0.16; lKneeAng = 0.1;
+        } else {
+          const walkCycle = t * 3.8;
+          const stride = Math.sin(walkCycle);
+          hipX = 95 + Math.min(1, t / 7.5) * 58;
+          hipY = 300 - Math.abs(Math.cos(walkCycle)) * 4;
+          torsoLean = 0.07;
+          headTilt = 0.1;
+          rHipAng = stride * 0.42;
+          rKneeAng = Math.max(0, -stride * 0.55) + 0.12;
+          lHipAng = -stride * 0.42;
+          lKneeAng = Math.max(0, stride * 0.55) + 0.12;
+          rShoulderAng = -stride * 0.32 + 0.1;
+          rElbowAng = -0.25;
+          lShoulderAng = stride * 0.32 - 0.1;
+          lElbowAng = -0.2;
+        }
+      } else {
+        const snap = Math.sin(t * 2.1);
+        hipX = isRaka ? 235 : 130;
+        hipY = 290 + Math.abs(snap) * 4;
+        torsoLean = snap * 0.12;
+        headTilt = snap * 0.28;
+        rShoulderAng = isRaka ? -0.95 + snap * 0.25 : -0.45 + snap * 0.2;
+        rElbowAng = isRaka ? -1.3 : -0.8;
+        lShoulderAng = 0.45 - snap * 0.2;
+        lElbowAng = -0.4;
+        rHipAng = 0.22; rKneeAng = 0.24;
+        lHipAng = -0.24; lKneeAng = 0.22;
+      }
+
+      const neckX = hipX + Math.sin(torsoLean) * 86 * scaleH;
+      const neckY = hipY - Math.cos(torsoLean) * 86 * scaleH;
+      const noseX = neckX + Math.sin(torsoLean + headTilt) * 28 * scaleH;
+      const noseY = neckY - Math.cos(torsoLean + headTilt) * 28 * scaleH;
+
+      const rShX = neckX - shoulderW * 0.65, rShY = neckY + 4;
+      const rElX = rShX + Math.sin(rShoulderAng) * upperArm;
+      const rElY = rShY + Math.cos(rShoulderAng) * upperArm;
+      const rWrX = rElX + Math.sin(rShoulderAng + rElbowAng) * foreArm;
+      const rWrY = rElY + Math.cos(rShoulderAng + rElbowAng) * foreArm;
+
+      const lShX = neckX + shoulderW * 0.65, lShY = neckY + 4;
+      const lElX = lShX + Math.sin(lShoulderAng) * upperArm;
+      const lElY = lShY + Math.cos(lShoulderAng) * upperArm;
+      const lWrX = lElX + Math.sin(lShoulderAng + lElbowAng) * foreArm;
+      const lWrY = lElY + Math.cos(lShoulderAng + lElbowAng) * foreArm;
+
+      const rHpX = hipX - hipW * 0.55, rHpY = hipY;
+      const rKnX = rHpX + Math.sin(rHipAng) * thigh;
+      const rKnY = rHpY + Math.cos(rHipAng) * thigh;
+      const rAnX = rKnX + Math.sin(rHipAng + rKneeAng) * shin;
+      const rAnY = rKnY + Math.cos(rHipAng + rKneeAng) * shin;
+
+      const lHpX = hipX + hipW * 0.55, lHpY = hipY;
+      const lKnX = lHpX + Math.sin(lHipAng) * thigh;
+      const lKnY = lHpY + Math.cos(lHipAng) * thigh;
+      const lAnX = lKnX + Math.sin(lHipAng + lKneeAng) * shin;
+      const lAnY = lKnY + Math.cos(lHipAng + lKneeAng) * shin;
+
+      return [
+        [noseX, noseY], [neckX, neckY],
+        [rShX, rShY], [rElX, rElY], [rWrX, rWrY],
+        [lShX, lShY], [lElX, lElY], [lWrX, lWrY],
+        [rHpX, rHpY], [rKnX, rKnY], [rAnX, rAnY],
+        [lHpX, lHpY], [lKnX, lKnY], [lAnX, lAnY],
+        [noseX - 6, noseY - 4], [noseX + 6, noseY - 4]
+      ];
+    }
+
+    function drawCapsule(x1, y1, x2, y2, radius, color) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = radius * 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawSourcePanel(x, y, w, h, t, preset) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+
+      if (useUploadedVideo && videoEl.readyState >= 2) {
+        ctx.fillStyle = '#070a10';
+        ctx.fillRect(x, y, w, h);
+        const vw = videoEl.videoWidth || 16;
+        const vh = videoEl.videoHeight || 9;
+        const scaleFit = Math.min(w / vw, h / vh);
+        const dw = vw * scaleFit;
+        const dh = vh * scaleFit;
+        ctx.drawImage(videoEl, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh);
+      } else {
+        const grad = ctx.createLinearGradient(x, y, x, y + h);
+        grad.addColorStop(0, '#9ea4ac');
+        grad.addColorStop(0.72, '#8b919a');
+        grad.addColorStop(1, '#757b84');
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, y, w, h);
+
+        const scale = w / 360;
+        ctx.translate(x, y + 48);
+        ctx.scale(scale, scale);
+
+        for (const char of ['laras', 'raka']) {
+          const pts = computeSyntheticSkeleton(t, preset, char);
+          const mainCol = char === 'raka' ? '#ff2424' : '#1b6eff';
+          const darkCol = char === 'raka' ? '#b81111' : '#1044a8';
+
+          drawCapsule(pts[8][0], pts[8][1], pts[9][0], pts[9][1], 9, darkCol);
+          drawCapsule(pts[9][0], pts[9][1], pts[10][0], pts[10][1], 8, mainCol);
+          drawCapsule(pts[11][0], pts[11][1], pts[12][0], pts[12][1], 9, darkCol);
+          drawCapsule(pts[12][0], pts[12][1], pts[13][0], pts[13][1], 8, mainCol);
+
+          ctx.fillStyle = mainCol;
+          ctx.beginPath();
+          ctx.moveTo(pts[2][0] - 6, pts[2][1]);
+          ctx.lineTo(pts[5][0] + 6, pts[5][1]);
+          ctx.lineTo(pts[11][0] + 10, pts[11][1] + (char === 'raka' ? 36 : 6));
+          ctx.lineTo(pts[8][0] - 10, pts[8][1] + (char === 'raka' ? 36 : 6));
+          ctx.closePath();
+          ctx.fill();
+
+          drawCapsule(pts[2][0], pts[2][1], pts[3][0], pts[3][1], 7, mainCol);
+          drawCapsule(pts[3][0], pts[3][1], pts[4][0], pts[4][1], 6, darkCol);
+          drawCapsule(pts[5][0], pts[5][1], pts[6][0], pts[6][1], 7, mainCol);
+          drawCapsule(pts[6][0], pts[6][1], pts[7][0], pts[7][1], 6, darkCol);
+
+          ctx.fillStyle = char === 'raka' ? '#e2e4e8' : '#49505a';
+          ctx.beginPath();
+          ctx.arc(pts[0][0], pts[0][1] - 4, 15, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (char === 'raka') {
+            ctx.fillStyle = '#14f1ff';
+            ctx.fillRect(pts[4][0] - 12, pts[4][1] - 8, 18, 11);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawSingleSkeleton(pts, label, boxColor) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const [px, py] of pts) {
+        minX = Math.min(minX, px - 22);
+        minY = Math.min(minY, py - 24);
+        maxX = Math.max(maxX, px + 22);
+        maxY = Math.max(maxY, py + 16);
+      }
+      ctx.strokeStyle = boxColor;
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(minX, minY, maxX - minX, maxY - minY);
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = boxColor;
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(label, minX, minY - 6);
+
+      for (const [a, b, col] of LIMBS) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(pts[a][0], pts[a][1]);
+        ctx.lineTo(pts[b][0], pts[b][1]);
+        ctx.stroke();
+      }
+      for (let i = 0; i < pts.length; i++) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(pts[i][0], pts[i][1], 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawPosePanel(x, y, w, h, t, preset, transparentBg = false) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+
+      if (!transparentBg) {
+        ctx.fillStyle = '#05070b';
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = 'rgba(38, 230, 255, 0.08)';
+        ctx.lineWidth = 1;
+        for (let gx = 0; gx < w; gx += 26) {
+          ctx.beginPath(); ctx.moveTo(x + gx, y); ctx.lineTo(x + gx, y + h); ctx.stroke();
+        }
+        for (let gy = 0; gy < h; gy += 26) {
+          ctx.beginPath(); ctx.moveTo(x, y + gy); ctx.lineTo(x + w, y + gy); ctx.stroke();
+        }
+      }
+
+      const scale = w / 360;
+      ctx.translate(x, y + 48);
+      ctx.scale(scale, scale);
+
+      if (useUploadedVideo && trackedPts) {
+        drawSingleSkeleton(trackedPts, 'UPLOAD POSE TRACK', '#26e6ff');
+      } else {
+        drawSingleSkeleton(computeSyntheticSkeleton(t, preset, 'laras'), 'MASK: LARAS', '#38bdf8');
+        drawSingleSkeleton(computeSyntheticSkeleton(t, preset, 'raka'), 'MASK: RAKA', '#ff6b6b');
+      }
+      ctx.restore();
+    }
+
+    function drawAnimeCharacterFromPts(pts, styleKind) {
+      const isRaka = styleKind === 'raka';
+      const coatCol = isRaka ? '#4a1520' : '#151a24';
+      const rimCol = isRaka ? '#7c2436' : '#38e8ff';
+      const legDark = isRaka ? '#0b0e14' : '#0d1017';
+      const legLight = isRaka ? '#141822' : '#161b26';
+
+      drawCapsule(pts[8][0], pts[8][1], pts[9][0], pts[9][1], 9, legLight);
+      drawCapsule(pts[9][0], pts[9][1], pts[10][0], pts[10][1], 8, legDark);
+      drawCapsule(pts[11][0], pts[11][1], pts[12][0], pts[12][1], 9, legLight);
+      drawCapsule(pts[12][0], pts[12][1], pts[13][0], pts[13][1], 8, legDark);
+
+      ctx.fillStyle = coatCol;
+      ctx.strokeStyle = rimCol;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(pts[2][0] - 7, pts[2][1]);
+      ctx.lineTo(pts[5][0] + 7, pts[5][1]);
+      ctx.lineTo(pts[11][0] + 12, pts[11][1] + (isRaka ? 38 : 10));
+      ctx.lineTo(pts[8][0] - 12, pts[8][1] + (isRaka ? 38 : 10));
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      drawCapsule(pts[2][0], pts[2][1], pts[3][0], pts[3][1], 7, coatCol);
+      drawCapsule(pts[3][0], pts[3][1], pts[4][0], pts[4][1], 6, legDark);
+      drawCapsule(pts[5][0], pts[5][1], pts[6][0], pts[6][1], 7, coatCol);
+      drawCapsule(pts[6][0], pts[6][1], pts[7][0], pts[7][1], 6, legDark);
+
+      ctx.fillStyle = '#d8c2b4';
+      ctx.beginPath();
+      ctx.arc(pts[0][0], pts[0][1] - 3, 12.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (isRaka) {
+        ctx.fillStyle = '#090b10';
+        ctx.fillRect(pts[0][0] - 10.5, pts[0][1] - 6, 8.5, 5);
+        ctx.fillRect(pts[0][0] + 1.5, pts[0][1] - 6, 8.5, 5);
+        ctx.fillStyle = '#dfe5ee';
+        ctx.beginPath();
+        ctx.arc(pts[0][0], pts[0][1] - 9, 15, Math.PI, Math.PI * 2);
+        ctx.closePath();
+        ctx.fill();
+
+        const sx = pts[4][0] - 8;
+        const sy = pts[4][1] - 5;
+        const glow = ctx.createRadialGradient(sx, sy, 2, sx, sy, 44);
+        glow.addColorStop(0, 'rgba(46, 242, 255, 0.65)');
+        glow.addColorStop(1, 'rgba(46, 242, 255, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 44, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2ef2ff';
+        ctx.fillRect(sx - 7, sy - 4.5, 14, 9);
+      } else {
+        ctx.fillStyle = '#0e121a';
+        ctx.beginPath();
+        ctx.arc(pts[0][0], pts[0][1] - 6, 14, Math.PI * 0.9, Math.PI * 2.15);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#2ef2ff';
+        ctx.beginPath();
+        ctx.arc(pts[7][0], pts[7][1], 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawAnimePanel(x, y, w, h, t, preset) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+
+      const sky = ctx.createLinearGradient(x, y, x, y + h);
+      sky.addColorStop(0, '#070a10');
+      sky.addColorStop(0.65, '#0d131d');
+      sky.addColorStop(1, '#06080c');
+      ctx.fillStyle = sky;
+      ctx.fillRect(x, y, w, h);
+
+      ctx.fillStyle = '#111722';
+      ctx.fillRect(x + 14, y + 48, 90, h - 110);
+      ctx.fillRect(x + 150, y + 32, 120, h - 95);
+      ctx.fillStyle = 'rgba(255, 195, 110, 0.25)';
+      ctx.fillRect(x + 34, y + 92, 18, 8);
+      ctx.fillRect(x + 180, y + 76, 22, 10);
+
+      ctx.fillStyle = '#090c12';
+      ctx.fillRect(x, y + h * 0.78, w, h * 0.22);
+      ctx.strokeStyle = 'rgba(46, 242, 255, 0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, y + h * 0.78);
+      ctx.lineTo(x + w, y + h * 0.78);
+      ctx.stroke();
+
+      const scale = w / 360;
+      ctx.save();
+      ctx.translate(x, y + 48);
+      ctx.scale(scale, scale);
+
+      if (useUploadedVideo && trackedPts) {
+        drawAnimeCharacterFromPts(trackedPts, 'raka');
+      } else {
+        drawAnimeCharacterFromPts(computeSyntheticSkeleton(t, preset, 'laras'), 'laras');
+        drawAnimeCharacterFromPts(computeSyntheticSkeleton(t, preset, 'raka'), 'raka');
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(180, 235, 255, 0.24)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 55; i++) {
+        const rx = x + ((i * 53 + t * 90) % w);
+        const ry = y + ((i * 97 + t * 420) % h);
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - 4, ry + 16);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawPanelHeader(x, y, w, stepNum, title) {
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.9)';
+      ctx.fillRect(x, y, w, 44);
+      ctx.strokeStyle = 'rgba(56, 232, 255, 0.25)';
+      ctx.strokeRect(x, y, w, 44);
+
+      ctx.fillStyle = '#26e6ff';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(stepNum, x + 10, y + 17);
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.fillText(title, x + 10, y + 34);
+    }
+
+    function renderFrame(t) {
+      ctx.fillStyle = '#07090d';
+      ctx.fillRect(0, 0, W, H);
+
+      const mode = viewMode.value;
+      const preset = actionPreset.value;
+
+      if (mode === 'pipeline') {
+        const margin = 18;
+        const gap = 18;
+        const panelW = (W - margin * 2 - gap * 2) / 3;
+        const panelY = 18;
+        const panelH = H - 36;
+
+        const x1 = margin;
+        const x2 = margin + panelW + gap;
+        const x3 = margin + (panelW + gap) * 2;
+
+        drawSourcePanel(x1, panelY + 44, panelW, panelH - 44, t, preset);
+        drawPanelHeader(x1, panelY, panelW, 'INPUT', useUploadedVideo ? '1. Video Upload' : '1. Blockout 3D');
+
+        drawPosePanel(x2, panelY + 44, panelW, panelH - 44, t, preset, false);
+        drawPanelHeader(x2, panelY, panelW, 'CONTROL', '2. Skeleton Pose');
+
+        drawAnimePanel(x3, panelY + 44, panelW, panelH - 44, t, preset);
+        drawPanelHeader(x3, panelY, panelW, 'OUTPUT', '3. Pose-transfer');
+      } else if (mode === 'wipe') {
+        const margin = 22;
+        const boxW = W - margin * 2;
+        const boxH = H - margin * 2;
+        const wipeRatio = 0.5 + Math.sin(t * 1.1) * 0.36;
+        const splitX = margin + boxW * wipeRatio;
+
+        drawAnimePanel(margin, margin, boxW, boxH, t, preset);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(margin, margin, splitX - margin, boxH);
+        ctx.clip();
+        drawSourcePanel(margin, margin, boxW, boxH, t, preset);
+        drawPosePanel(margin, margin, boxW, boxH, t, preset, true);
+        ctx.restore();
+
+        ctx.strokeStyle = '#26e6ff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(splitX, margin);
+        ctx.lineTo(splitX, margin + boxH);
+        ctx.stroke();
+      } else {
+        const margin = 22;
+        const halfW = (W - margin * 3) / 2;
+        const boxH = H - margin * 2;
+
+        drawPosePanel(margin, margin + 44, halfW, boxH - 44, t, preset, false);
+        drawPanelHeader(margin, margin, halfW, 'SKELETON', 'Koordinat Sendi');
+
+        drawAnimePanel(margin * 2 + halfW, margin + 44, halfW, boxH - 44, t, preset);
+        drawPosePanel(margin * 2 + halfW, margin + 44, halfW, boxH - 44, t, preset, true);
+        drawPanelHeader(margin * 2 + halfW, margin, halfW, 'OVERLAY', 'Anatomi & Skeleton');
+      }
+
+      scrubber.value = t.toFixed(2);
+      timeLabel.textContent = `${t.toFixed(1)}s / ${duration.toFixed(1)}s`;
+    }
+
+    function loop(now) {
+      requestAnimationFrame(loop);
+      const dt = Math.min(0.1, (now - lastNow) / 1000);
+      lastNow = now;
+
+      if (useUploadedVideo) {
+        if (playing && videoEl.paused && videoEl.readyState >= 2) {
+          videoEl.play().catch(() => {});
+        }
+        simTime = videoEl.currentTime || 0;
+        analyzeUploadedVideoFrame();
+      } else if (playing) {
+        simTime += dt;
+        if (simTime > duration) simTime = 0;
+      }
+      renderFrame(simTime);
+    }
+
+    renderFrame(0);
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
